@@ -54,6 +54,7 @@ Prevent memory silos between Antigravity and Codex:
 1. **Project Memory (`<repo>/AGENTS.md`)**: After completing significant features, refactors, or bug fixes, update or create the repository's `AGENTS.md` with concise architecture decisions, verified endpoints/schemas, pitfalls to avoid, and standard test commands. Both Antigravity and Codex automatically read `AGENTS.md`.
 2. **Global Memory (`~/.codex/AGENTS.md`)**: If the user establishes a new cross-project preference, workflow rule, or workspace convention, update the global `AGENTS.md` as well.
 3. **Thread Closure (Optional)**: If you made final polish edits outside Codex after a Codex session, briefly note the final outcome in `AGENTS.md` (or via a short `codex_reply` summary) so context stays unified.
+4. **GitHub Auto-Sync (Mandatory for Hosted Repos)**: Whenever a GitHub-hosted repository—or this Codex collaboration workflow itself (`codex-commander` skill, MCP bridge `server.mjs`, global workflow templates)—receives substantive, verified changes during a session, automatically check `git status` / `git diff`, stage only intended files (excluding logs/secrets/unrelated local artifacts), `git commit`, and `git push` to the corresponding remote without waiting for an extra user reminder. Keep public workflow repositories sanitized (use placeholder paths and never commit personal directories or tokens).
 
 ### 6. Synthesize for the User
 Present a concise, human-friendly summary:

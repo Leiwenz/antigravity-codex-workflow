@@ -17,3 +17,4 @@
 1. **进项目先读 `AGENTS.md`**：每个重点项目根目录的 `AGENTS.md` 是 Antigravity 与 Codex 的共同事实源（记录架构决策、接口真相、踩过的坑和当前状态）。
 2. **重要变更后同步更新 `AGENTS.md`**：完成重大重构、修复隐蔽 Bug 或改变部署/同步链路后，把核心结论精炼追加到项目 `AGENTS.md`，确保另一侧 Agent 随时无缝衔接。
 3. **验证优先**：所有代码改动以真实运行结果（单元测试、构建检查、端到端测试）为准，不做无依据的口头断言。
+4. **GitHub 仓库自动同步更新**：凡已关联 GitHub 远端的项目或协作流仓库，在对话中完成实质改动并验证通过后，需自觉核对 `git status`、`git commit` 并 `git push` 到对应远端；若修改了通用协作约定或 `codex-commander` 技能，同步脱敏版本到 `<workspace-root>/antigravity-codex-workflow/` 一并提交推送。推送前严禁误提交本地无关文件、运行日志或个人隐私信息。
