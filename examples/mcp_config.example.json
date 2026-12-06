@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "codex": {
+      "command": "node",
+      "args": [
+        "<path-to-antigravity-codex-workflow>/server.mjs"
+      ],
+      "env": {
+        "CODEX_ENFORCED_MODEL": "gpt-6.2-sol",
+        "CODEX_ENFORCED_REASONING_EFFORT": "xhigh"
+      }
+    }
+  }
+}

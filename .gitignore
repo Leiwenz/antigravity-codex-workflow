@@ -1,0 +1,7 @@
+# 本地运行日志与临时文件（严禁提交）
+logs/
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+node_modules/
