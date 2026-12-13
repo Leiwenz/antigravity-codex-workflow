@@ -20,7 +20,7 @@
 
 ```text
 .
-├── server.mjs                        # 零依赖 Node.js MCP Bridge v2（强制 gpt-6.3-astra + xhigh，支持 env 覆盖）
+├── server.mjs                        # 零依赖 Node.js MCP Bridge v2（强制 gpt-6.3-astra + high，支持 env 覆盖）
 ├── package.json                      # 基础元信息与语法校验脚本
 ├── .gitignore                        # 忽略 logs/ 运行日志与临时文件
 ├── examples/
@@ -49,7 +49,7 @@
 
 `server.mjs` 默认将 `codex_start`、`codex_exec`、`codex_reply` 与 `codex_review` 强制锁定为：
 - **模型**：`gpt-6.3-astra`
-- **思考强度**：`xhigh`
+- **思考强度**：`high`
 
 外部调用参数不会将其意外降级；如需调整，可通过 MCP 进程环境变量 `CODEX_ENFORCED_MODEL` 与 `CODEX_ENFORCED_REASONING_EFFORT` 统一覆盖。
 
@@ -80,7 +80,7 @@ git clone https://github.com/Leiwenz/antigravity-codex-workflow.git
       "args": ["<path-to-antigravity-codex-workflow>/server.mjs"],
       "env": {
         "CODEX_ENFORCED_MODEL": "gpt-6.3-astra",
-        "CODEX_ENFORCED_REASONING_EFFORT": "xhigh"
+        "CODEX_ENFORCED_REASONING_EFFORT": "high"
       }
     }
   }

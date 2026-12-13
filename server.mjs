@@ -18,7 +18,7 @@ const SERVER_INFO = {
 const DEFAULT_TIMEOUT_MS = 5 * 60 * 1000;
 const DEFAULT_ASYNC_TIMEOUT_MS = 20 * 60 * 1000;
 const ENFORCED_MODEL = (process.env.CODEX_ENFORCED_MODEL || "gpt-6.3-astra").trim();
-const ENFORCED_REASONING_EFFORT = (process.env.CODEX_ENFORCED_REASONING_EFFORT || "xhigh").trim();
+const ENFORCED_REASONING_EFFORT = (process.env.CODEX_ENFORCED_REASONING_EFFORT || "high").trim();
 
 /** Active & recently completed async jobs */
 const jobs = new Map();

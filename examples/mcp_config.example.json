@@ -7,7 +7,7 @@
       ],
       "env": {
         "CODEX_ENFORCED_MODEL": "gpt-6.3-astra",
-        "CODEX_ENFORCED_REASONING_EFFORT": "xhigh"
+        "CODEX_ENFORCED_REASONING_EFFORT": "high"
       }
     }
   }
