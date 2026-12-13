@@ -17,7 +17,7 @@ const SERVER_INFO = {
 
 const DEFAULT_TIMEOUT_MS = 5 * 60 * 1000;
 const DEFAULT_ASYNC_TIMEOUT_MS = 20 * 60 * 1000;
-const ENFORCED_MODEL = (process.env.CODEX_ENFORCED_MODEL || "gpt-6.2-sol").trim();
+const ENFORCED_MODEL = (process.env.CODEX_ENFORCED_MODEL || "gpt-6.3-astra").trim();
 const ENFORCED_REASONING_EFFORT = (process.env.CODEX_ENFORCED_REASONING_EFFORT || "xhigh").trim();
 
 /** Active & recently completed async jobs */
@@ -39,8 +39,31 @@ function compareVersionsDesc(a, b) {
   return b.localeCompare(a);
 }
 
+function isUsableBinary(candidate) {
+  if (!fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) {
+    return false;
+  }
+  if (process.platform === "win32") {
+    const parsed = path.parse(candidate);
+    const shimPath = path.join(parsed.dir, `${parsed.name}.shim`);
+    if (fs.existsSync(shimPath)) {
+      try {
+        const shimContent = fs.readFileSync(shimPath, "utf8");
+        const match = shimContent.match(/^\s*path\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\r\n]+))/im);
+        const targetPath = match && (match[1] || match[2] || match[3] || "").trim();
+        if (targetPath && !fs.existsSync(targetPath)) {
+          return false;
+        }
+      } catch {
+        // ignore shim parse errors
+      }
+    }
+  }
+  return true;
+}
+
 function findCodexBinary() {
-  if (process.env.CODEX_BIN && fs.existsSync(process.env.CODEX_BIN)) {
+  if (process.env.CODEX_BIN && isUsableBinary(process.env.CODEX_BIN)) {
     return process.env.CODEX_BIN;
   }
 
@@ -50,7 +73,7 @@ function findCodexBinary() {
     if (!dir) continue;
     for (const ext of exts) {
       const candidate = path.join(dir, `codex${ext}`);
-      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+      if (isUsableBinary(candidate)) {
         return candidate;
       }
     }
@@ -76,6 +99,20 @@ function findCodexBinary() {
         }
       } catch {
         // ignore WindowsApps access errors
+      }
+    }
+
+    const configPath = path.join(home, ".codex", "config.toml");
+    if (fs.existsSync(configPath)) {
+      try {
+        const configText = fs.readFileSync(configPath, "utf8");
+        const match = configText.match(/^\s*CODEX_CLI_PATH\s*=\s*(?:"([^"]+)"|'([^']+)')/m);
+        const cliPath = match && (match[1] || match[2] || "").trim();
+        if (cliPath && fs.existsSync(cliPath)) {
+          return cliPath;
+        }
+      } catch {
+        // ignore config read errors
       }
     }
   }
@@ -714,12 +751,12 @@ const TOOLS = [
         },
         model: {
           type: "string",
-          description: "已强制锁定为 gpt-6.2-sol + xhigh（入参将被覆盖）。",
+          description: `已强制锁定为 ${ENFORCED_MODEL} + ${ENFORCED_REASONING_EFFORT}（入参将被覆盖）。`,
         },
         reasoning_effort: {
           type: "string",
           enum: ["low", "medium", "high", "xhigh"],
-          description: "已强制锁定为 gpt-6.2-sol + xhigh（入参将被覆盖）。",
+          description: `已强制锁定为 ${ENFORCED_MODEL} + ${ENFORCED_REASONING_EFFORT}（入参将被覆盖）。`,
         },
         timeout_ms: {
           type: "number",
@@ -768,12 +805,12 @@ const TOOLS = [
         },
         model: {
           type: "string",
-          description: "已强制锁定为 gpt-6.2-sol + xhigh（入参将被覆盖）。",
+          description: `已强制锁定为 ${ENFORCED_MODEL} + ${ENFORCED_REASONING_EFFORT}（入参将被覆盖）。`,
         },
         reasoning_effort: {
           type: "string",
           enum: ["low", "medium", "high", "xhigh"],
-          description: "已强制锁定为 gpt-6.2-sol + xhigh（入参将被覆盖）。",
+          description: `已强制锁定为 ${ENFORCED_MODEL} + ${ENFORCED_REASONING_EFFORT}（入参将被覆盖）。`,
         },
         timeout_ms: { type: "number", description: "Timeout in ms (default: 300000)." },
       },
@@ -792,12 +829,12 @@ const TOOLS = [
         cwd: { type: "string", description: "Working directory (absolute path)." },
         model: {
           type: "string",
-          description: "已强制锁定为 gpt-6.2-sol + xhigh（入参将被覆盖）。",
+          description: `已强制锁定为 ${ENFORCED_MODEL} + ${ENFORCED_REASONING_EFFORT}（入参将被覆盖）。`,
         },
         reasoning_effort: {
           type: "string",
           enum: ["low", "medium", "high", "xhigh"],
-          description: "已强制锁定为 gpt-6.2-sol + xhigh（入参将被覆盖）。",
+          description: `已强制锁定为 ${ENFORCED_MODEL} + ${ENFORCED_REASONING_EFFORT}（入参将被覆盖）。`,
         },
         timeout_ms: { type: "number", description: "Timeout in ms (default: 300000)." },
       },

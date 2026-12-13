@@ -35,8 +35,8 @@ Every prompt you author for Codex MUST include:
 ### 3. Dispatch with Live Progress & Right Mode
 Choose between **Async (Preferred for Real Work)** and **Sync (Quick Lookups Only)**:
 - **Medium / Large Coding, Refactoring, or Deep Research (> 60s)** → **ALWAYS use `codex_start` + `codex_status`** (never block on `codex_exec` and risk the 3-minute MCP call timeout!):
-  1. **强制模型与思考强度**：所有 Codex 协作调用（`codex_start` / `codex_exec` / `codex_reply` / `codex_review`）必须强制使用 `gpt-6.2-sol` + `xhigh`，严禁降级为 `high`/`medium`/`low` 或其他模型（调用时显式传入 `model: "gpt-6.2-sol"`, `reasoning_effort: "xhigh"`，同时已由桥接器 `server.mjs` 底层强锁兜底）。
-  2. Call `codex_start` with a clear `title`, `prompt`, absolute `cwd`, `sandbox` (`read-only` or `workspace-write`), `model: "gpt-6.2-sol"`, and `reasoning_effort: "xhigh"`.
+  1. **强制模型与思考强度**：所有 Codex 协作调用（`codex_start` / `codex_exec` / `codex_reply` / `codex_review`）必须强制使用 `gpt-6.3-astra` + `xhigh`，严禁降级为 `high`/`medium`/`low` 或其他模型（调用时显式传入 `model: "gpt-6.3-astra"`, `reasoning_effort: "xhigh"`，同时已由桥接器 `server.mjs` 底层强锁兜底）。
+  2. Call `codex_start` with a clear `title`, `prompt`, absolute `cwd`, `sandbox` (`read-only` or `workspace-write`), `model: "gpt-6.3-astra"`, and `reasoning_effort: "xhigh"`.
   3. Immediately share the returned `log_file` path (`<bridge-dir>/logs/<job_id>.md`) with the user so they can open live progress anytime.
   4. Poll progress periodically with `codex_status` (using `schedule` timer if waiting between checks, never shell `sleep`) and **report meaningful progress milestones to the user** (what Codex is reading, editing, or testing).
   5. Use `codex_stop` if Codex gets stuck or goes off-track.
