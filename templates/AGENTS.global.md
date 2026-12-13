@@ -1,5 +1,7 @@
 # 全局协作与偏好记忆（Antigravity ↔ Codex 共享）
 
+本机全局规则维护在 `~/.codex/AGENTS.md`。在 Antigravity 的 `~/.gemini/config/GEMINI.md` 中设置读取指引，指向同一份文件。公开仓库只保存脱敏模板。
+
 ## 用户偏好
 - **回复语言**：始终使用**简体中文**沟通（代码、标识符、路径、命令保留原文）。
 - **Codex 模型与思考强度**：Antigravity 与 Codex 协作一律强制使用 `gpt-6.3-astra` + `xhigh`，不得降级。

@@ -92,10 +92,9 @@ git clone https://github.com/Leiwenz/antigravity-codex-workflow.git
 - `~/.gemini/config/skills/codex-commander/SKILL.md`
 
 ### 4. 部署共享记忆模板
-将 [templates/AGENTS.global.md](templates/AGENTS.global.md) 复制到 Codex 全局记忆路径并根据本机环境微调：
-- `~/.codex/AGENTS.md`
+将 [templates/AGENTS.global.md](templates/AGENTS.global.md) 复制到 `~/.codex/AGENTS.md`，并按本机环境调整。在 Antigravity 的 `~/.gemini/config/GEMINI.md` 中加入指引，让它读取同一份 `~/.codex/AGENTS.md`。
 
-并在每个具体业务仓库根目录维护一份 `<repo>/AGENTS.md`，记录架构、数据契约与常用验证命令。
+在每个业务仓库根目录维护一份 `AGENTS.md`，供双方查阅架构、数据契约与验证命令。
 
 ---
 
