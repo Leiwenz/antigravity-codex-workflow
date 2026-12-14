@@ -13,6 +13,7 @@
 - **Windows 沙箱浏览器禁忌**：严禁在 Codex 沙箱内运行 Playwright / `chrome-headless-shell.exe`（会触发 `0x80000003` 系统异常弹窗）；真机浏览器验收统一由 Antigravity 内置 `browser` subagent 执行。
 - **主要工作区示例**：`<workspace-root>/`
   - `<workspace-root>/antigravity-codex-workflow/`：Antigravity 与 Codex 协作的本地 MCP Bridge v2（实时任务日志位于 `logs/`）。
+  - `<workspace-root>/dsh-mcp-bridge/`：Antigravity 与 DeepSeek Harness (`dsh --profile headless --json`) 协作的本地 MCP Bridge（走官方 API，用于大批量低成本初筛与长文本审计；与 Codex `gpt-6.3-astra`/`high` 形成「总控 + 初筛 + 精准复核验收」三方流水线）。
   - `<workspace-root>/<project-a>/`：业务项目目录（具体约定与架构见项目根目录 `AGENTS.md`）。
 
 ## 双 Agent 共享记忆约定
