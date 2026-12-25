@@ -20,8 +20,8 @@ const DEFAULT_ASYNC_TIMEOUT_MS = 20 * 60 * 1000;
 const ENFORCED_MODEL = (process.env.CODEX_ENFORCED_MODEL || "gpt-6.3-astra").trim();
 const ENFORCED_REASONING_EFFORT = (process.env.CODEX_ENFORCED_REASONING_EFFORT || "high").trim();
 
-/** Active & recently completed async jobs */
-const jobs = new Map();
+const MAX_FINISHED_JOBS = 100;
+const JOB_TTL_MS = 24 * 60 * 60 * 1000;
 
 function log(...args) {
   process.stderr.write(`[codex-mcp-bridge] ${args.join(" ")}\n`);
@@ -162,28 +162,21 @@ function safeReadAndRemove(filePath) {
   return "";
 }
 
-function buildExecArgs({ sandbox, cwd, model, effort, outFile, sessionId }) {
-  const args = sessionId
-    ? ["exec", "resume", "--json", "--skip-git-repo-check", "-o", outFile]
-    : ["exec", "--json", "--skip-git-repo-check", "-s", sandbox, "-C", cwd, "-o", outFile];
-  if (model) {
-    args.push("-m", model);
-  }
-  if (effort) {
-    args.push("-c", `model_reasoning_effort="${effort}"`);
-  }
-  if (sessionId) {
-    args.push(sessionId, "-");
-  } else {
-    args.push("-");
-  }
+function buildExecArgs({ sandbox, cwd, outFile, sessionId }) {
+  // -s and -C belong to exec, not its resume subcommand.
+  const args = ["exec", "-s", sandbox, "-C", cwd];
+  if (sessionId) args.push("resume");
+  args.push("--json", "--skip-git-repo-check", "-o", outFile,
+    "-m", ENFORCED_MODEL, "-c", `model_reasoning_effort="${ENFORCED_REASONING_EFFORT}"`);
+  if (sessionId) args.push("--", sessionId);
+  args.push("-");
   return args;
 }
 
 function summarizeEvent(evt) {
   if (!evt || typeof evt !== "object") return null;
   if (evt.type === "thread.started") {
-    return `会话启动 (${evt.thread_id || evt.session_id || ""})`;
+    return `会话启动 (${evt.thread_id || evt.session_id || evt.thread?.id || ""})`;
   }
   if (evt.type === "turn.started") {
     return "开始推理与规划";
@@ -212,7 +205,7 @@ function summarizeEvent(evt) {
     }
     if (item.type === "file_change") {
       const changes = Array.isArray(item.changes)
-        ? item.changes.map((c) => `${c.kind || "edit"}:${c.path}`).join(", ")
+        ? item.changes.map((c) => `${c?.kind || "edit"}:${c?.path || ""}`).join(", ")
         : "";
       return `[文件变更${phase}] ${changes || item.status || ""}`;
     }
@@ -239,16 +232,202 @@ function appendJobLog(logFile, line) {
   }
 }
 
-function runCodexProcess({ args, stdinText, cwd, timeoutMs = DEFAULT_TIMEOUT_MS }) {
-  const codexBin = findCodexBinary();
-  return new Promise((resolve, reject) => {
-    const child = spawn(codexBin, args, {
-      cwd: cwd || process.cwd(),
-      env: { ...process.env },
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-    });
+function spawnCodex(args, cwd) {
+  return spawn(findCodexBinary(), args, {
+    cwd, stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
+  });
+}
 
+// Process both complete JSONL records and the optional final record without LF.
+function eventStream(job) {
+  let pending = "";
+  function consume(line) {
+    const raw = line.trim();
+    if (!raw.startsWith("{")) {
+      if (raw) job.diagnostic = raw.slice(-16000);
+      return;
+    }
+    let evt;
+    try {
+      evt = JSON.parse(raw);
+    } catch {
+      job.parseError = "Codex JSONL 事件截断或格式错误";
+      recordEvent(job, job.parseError);
+      return;
+    }
+    const id = evt.thread_id || evt.session_id || evt.thread?.id;
+    if (typeof id === "string") job.sessionId = id;
+    if (evt.type === "item.completed" && evt.item?.type === "agent_message" &&
+        typeof evt.item.text === "string" && evt.item.text.trim()) {
+      job.lastMessage = evt.item.text;
+      if (evt.item.phase !== "commentary") job.candidate = evt.item.text;
+    }
+    if (evt.type === "turn.failed") {
+      job.failure = evt.error?.message || evt.message || job.error || "turn.failed";
+    } else if (evt.type === "error") {
+      job.error = evt.message || evt.error?.message || "Codex error";
+    } else if (evt.type === "turn.completed") {
+      // Some CLI versions also send error events while retrying a request.
+      job.error = "";
+      job.completed = true;
+    }
+    if (job.logFile) recordEvent(job, summarizeEvent(evt));
+  }
+  return {
+    write(chunk) {
+      const lines = (pending + chunk).split("\n");
+      pending = lines.pop();
+      for (const line of lines) consume(line);
+    },
+    end() { consume(pending); pending = ""; },
+  };
+}
+
+function recordEvent(job, summary) {
+  if (!summary || !job.logFile) return;
+  const entry = `[${new Date().toLocaleTimeString()}] ${summary}`;
+  job.events.push(entry);
+  if (job.events.length > 100) job.events.shift();
+  appendJobLog(job.logFile, `- ${entry}`);
+}
+
+function finishJob(job, code, signal, output) {
+  job.endedAt = Date.now();
+  job.exitCode = code;
+  const errors = [job.lastError, job.processError, job.failure, job.error].filter(Boolean);
+  if (job.parseError && !output && !job.completed) errors.push(job.parseError);
+  if (job.lastMessage && !output && !job.candidate && !errors.length && code === 0) {
+    errors.push("Codex 仅返回阶段回复，未收到最终输出");
+  }
+  if (job.status === "running") {
+    job.status = code === 0 && !signal && !errors.length ? "completed" : "failed";
+  }
+  if (job.status === "completed") {
+    job.finalOutput = output || job.candidate || "";
+  } else {
+    if (job.stderr.trim()) errors.push(job.stderr.trim());
+    if (!errors.length && job.diagnostic) errors.push(job.diagnostic);
+    if (!errors.length) errors.push(signal ? `Codex killed by ${signal}` : `Codex exited with code ${code}`);
+    job.lastError = [...new Set(errors)].join("\n");
+    job.partialOutput = output || job.lastMessage || "";
+  }
+  // Retain only the status summary and the last 100 progress entries.
+  for (const key of ["child", "timer", "lastMessage", "candidate", "stderr", "processError",
+    "failure", "error", "parseError", "completed", "diagnostic"]) delete job[key];
+}
+
+function outputSections(job) {
+  const parts = [];
+  if (job.lastError) parts.push(`--- 错误信息 ---\n${job.lastError}`);
+  if (job.partialOutput) parts.push(`--- 部分输出 ---\n${job.partialOutput}`);
+  if (job.finalOutput) parts.push(`--- 最终输出 ---\n${job.finalOutput}`);
+  return parts.join("\n\n");
+}
+
+function interrupt(job, status, reason) {
+  job.status = status;
+  job.lastError = reason;
+  clearTimeout(job.timer);
+  recordEvent(job, reason);
+  try {
+    job.child.kill("SIGKILL");
+  } catch (err) {
+    job.processError = err.message;
+  }
+}
+
+async function execute(params, runtime, name) {
+  const prompt = String(params?.prompt || "").trim();
+  if (!prompt) throw new Error("Missing required parameter: prompt");
+  const asyncJob = name === "codex_start";
+  const sessionId = name === "codex_exec" ? "" : String(params?.session_id || "").trim();
+  if (name === "codex_reply" && !sessionId) throw new Error("Missing required parameter: session_id");
+  const cwd = params?.cwd ? path.resolve(String(params.cwd)) : process.cwd();
+  const sandbox = params?.sandbox === "workspace-write" ? "workspace-write" : "read-only";
+  const timeoutMs = Number(params?.timeout_ms) > 0 ? Number(params.timeout_ms)
+    : asyncJob ? DEFAULT_ASYNC_TIMEOUT_MS : DEFAULT_TIMEOUT_MS;
+  const title = String(params?.title || prompt.slice(0, 60)).replace(/\s+/g, " ").trim();
+  const jobId = `job-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
+  const outFile = makeTempFilePath(`codex-${jobId}`);
+  const logFile = asyncJob ? path.join(runtime.logDir, `${jobId}.md`) : null;
+  const sandboxInfo = sessionId
+    ? `sandbox_requested: ${sandbox} | sandbox_effective: unconfirmed`
+    : `sandbox: ${sandbox}`;
+  if (logFile) {
+    fs.mkdirSync(runtime.logDir, { recursive: true });
+    fs.writeFileSync(logFile, [
+      `# Codex 任务：${title}\n`,
+      `- **Job ID**: \`${jobId}\``,
+      `- **工作目录**: \`${cwd}\``,
+      `- **请求沙箱**: \`${sandbox}\`（实际权限未确认）`,
+      `- **模型/思考强度**: \`${ENFORCED_MODEL}\` / \`${ENFORCED_REASONING_EFFORT}\``,
+      `- **启动时间**: ${new Date().toISOString()}\n`,
+      "## 实时进度\n",
+    ].join("\n"), "utf8");
+  }
+
+  const args = buildExecArgs({ sandbox, cwd, outFile, sessionId });
+  let child;
+  try {
+    child = runtime.launch(args, cwd);
+  } catch (err) {
+    appendJobLog(logFile, `\n## 启动失败\n${err.message}`);
+    throw err;
+  }
+  const job = {
+    jobId, title, sandboxInfo, logFile, child, status: "running", sessionId,
+    startedAt: Date.now(), endedAt: null, events: [], stderr: "",
+  };
+  if (asyncJob) runtime.jobs.set(jobId, job);
+  const stream = eventStream(job);
+  job.timer = setTimeout(() => {
+    interrupt(job, "timeout", `Codex timed out after ${timeoutMs}ms.`);
+  }, timeoutMs);
+  child.stdout.setEncoding("utf8").on("data", stream.write);
+  child.stderr.setEncoding("utf8").on("data", chunk => {
+    job.stderr = (job.stderr + chunk).slice(-16000);
+  });
+  const onError = err => { job.processError = err.message; };
+  child.stdin.on("error", onError);
+  child.on("error", onError);
+  // close follows spawn errors and waits for the output streams to drain.
+  const done = new Promise(resolve => {
+    child.once("close", (code, signal) => {
+      clearTimeout(job.timer);
+      stream.end();
+      finishJob(job, code, signal, safeReadAndRemove(outFile).trim());
+      if (asyncJob) {
+        appendJobLog(logFile,
+          `\n## 结束 (${job.status}, exit=${code}, session_id=${job.sessionId || "unknown"})\n\n${outputSections(job)}`);
+        pruneJobs(runtime.jobs);
+      }
+      resolve();
+    });
+  });
+  child.stdin.end(prompt, "utf8");
+
+  if (asyncJob) {
+    return {
+      content: [{ type: "text", text: [
+        `job_id: ${jobId}`, "status: running", `title: ${title}`, sandboxInfo, `log_file: ${logFile}`,
+        `提示：调用 codex_status({ job_id: "${jobId}" }) 可查看实时进度与最终输出。`,
+      ].join("\n") }],
+    };
+  }
+  await done;
+  const header = [
+    `session_id: ${job.sessionId || "unknown"}`, sandboxInfo, `model: ${ENFORCED_MODEL}`,
+    `reasoning_effort: ${ENFORCED_REASONING_EFFORT}`, `exit_code: ${job.exitCode}`,
+  ].join(" | ");
+  return {
+    isError: job.status !== "completed",
+    content: [{ type: "text", text: `${header}\n\n${job.finalOutput || outputSections(job)}` }],
+  };
+}
+
+function runReview({ launch, args, stdinText, cwd, timeoutMs }) {
+  return new Promise((resolve, reject) => {
+    const child = launch(args, cwd);
     let stdout = "";
     let stderr = "";
     let timedOut = false;
@@ -271,6 +450,7 @@ function runCodexProcess({ args, stdinText, cwd, timeoutMs = DEFAULT_TIMEOUT_MS 
       stderr += chunk;
     });
 
+    child.stdin.on("error", reject);
     child.on("error", (err) => {
       clearTimeout(timer);
       reject(err);
@@ -278,7 +458,7 @@ function runCodexProcess({ args, stdinText, cwd, timeoutMs = DEFAULT_TIMEOUT_MS 
 
     child.on("close", (code) => {
       clearTimeout(timer);
-      resolve({ code, stdout, stderr, timedOut, codexBin });
+      resolve({ code, stdout, stderr, timedOut });
     });
 
     if (stdinText !== undefined && stdinText !== null) {
@@ -288,153 +468,7 @@ function runCodexProcess({ args, stdinText, cwd, timeoutMs = DEFAULT_TIMEOUT_MS 
   });
 }
 
-function extractFromJsonl(stdout) {
-  let sessionId = null;
-  let lastAgentMessage = null;
-  let lastError = null;
-  const lines = stdout.split(/\r?\n/);
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith("{")) continue;
-    try {
-      const evt = JSON.parse(trimmed);
-      if (!sessionId) {
-        if (typeof evt.thread_id === "string") sessionId = evt.thread_id;
-        else if (typeof evt.session_id === "string") sessionId = evt.session_id;
-        else if (evt.thread && typeof evt.thread.id === "string") sessionId = evt.thread.id;
-      }
-      if (evt.type === "item.completed" && evt.item) {
-        if (evt.item.type === "agent_message" && typeof evt.item.text === "string") {
-          lastAgentMessage = evt.item.text;
-        }
-      }
-      if (evt.type === "turn.failed" && evt.error?.message) {
-        lastError = evt.error.message;
-      } else if (evt.type === "error" && evt.message) {
-        lastError = evt.message;
-      }
-    } catch {
-      // ignore non-JSON lines
-    }
-  }
-  return { sessionId, lastAgentMessage, lastError };
-}
-
-async function handleCodexExec(params) {
-  const prompt = String(params?.prompt || "").trim();
-  if (!prompt) throw new Error("Missing required parameter: prompt");
-
-  const cwd = params?.cwd ? path.resolve(String(params.cwd)) : process.cwd();
-  const sandbox = params?.sandbox === "workspace-write" ? "workspace-write" : "read-only";
-  const timeoutMs = Number(params?.timeout_ms) > 0 ? Number(params?.timeout_ms) : DEFAULT_TIMEOUT_MS;
-
-  const outFile = makeTempFilePath("codex-exec-out");
-  const args = buildExecArgs({
-    sandbox,
-    cwd,
-    model: ENFORCED_MODEL,
-    effort: ENFORCED_REASONING_EFFORT,
-    outFile,
-  });
-
-  const result = await runCodexProcess({ args, stdinText: prompt, cwd, timeoutMs });
-  const fileOutput = safeReadAndRemove(outFile).trim();
-  const { sessionId, lastAgentMessage, lastError } = extractFromJsonl(result.stdout);
-
-  const finalMessage = fileOutput || lastAgentMessage || "";
-  if (result.timedOut) {
-    return {
-      isError: true,
-      content: [
-        {
-          type: "text",
-          text: `Codex timed out after ${timeoutMs}ms.\nSession ID: ${sessionId || "N/A"}\nPartial output:\n${finalMessage || lastError || result.stderr}`,
-        },
-      ],
-    };
-  }
-
-  if (result.code !== 0 && !finalMessage) {
-    return {
-      isError: true,
-      content: [
-        {
-          type: "text",
-          text: `Codex exited with code ${result.code} (session_id: ${sessionId || "unknown"}).\nError:\n${lastError || result.stderr.trim() || result.stdout.trim()}`,
-        },
-      ],
-    };
-  }
-
-  const header = [
-    `session_id: ${sessionId || "unknown"}`,
-    `sandbox: ${sandbox}`,
-    `model: ${ENFORCED_MODEL}`,
-    `reasoning_effort: ${ENFORCED_REASONING_EFFORT}`,
-    `exit_code: ${result.code}`,
-  ].join(" | ");
-
-  return {
-    content: [{ type: "text", text: `${header}\n\n${finalMessage}` }],
-  };
-}
-
-async function handleCodexReply(params) {
-  const sessionId = String(params?.session_id || "").trim();
-  const prompt = String(params?.prompt || "").trim();
-  if (!sessionId) throw new Error("Missing required parameter: session_id");
-  if (!prompt) throw new Error("Missing required parameter: prompt");
-
-  const cwd = params?.cwd ? path.resolve(String(params.cwd)) : process.cwd();
-  const timeoutMs = Number(params?.timeout_ms) > 0 ? Number(params.timeout_ms) : DEFAULT_TIMEOUT_MS;
-
-  const outFile = makeTempFilePath("codex-reply-out");
-  const args = buildExecArgs({
-    cwd,
-    model: ENFORCED_MODEL,
-    effort: ENFORCED_REASONING_EFFORT,
-    outFile,
-    sessionId,
-  });
-
-  const result = await runCodexProcess({ args, stdinText: prompt, cwd, timeoutMs });
-  const fileOutput = safeReadAndRemove(outFile).trim();
-  const { sessionId: returnedSessionId, lastAgentMessage, lastError } = extractFromJsonl(
-    result.stdout
-  );
-
-  const finalMessage = fileOutput || lastAgentMessage || "";
-  if (result.timedOut) {
-    return {
-      isError: true,
-      content: [
-        {
-          type: "text",
-          text: `Codex reply timed out after ${timeoutMs}ms.\nSession ID: ${returnedSessionId || sessionId}`,
-        },
-      ],
-    };
-  }
-
-  if (result.code !== 0 && !finalMessage) {
-    return {
-      isError: true,
-      content: [
-        {
-          type: "text",
-          text: `Codex reply exited with code ${result.code} (session_id: ${returnedSessionId || sessionId}).\nError:\n${lastError || result.stderr.trim() || result.stdout.trim()}`,
-        },
-      ],
-    };
-  }
-
-  const header = `session_id: ${returnedSessionId || sessionId} | model: ${ENFORCED_MODEL} | reasoning_effort: ${ENFORCED_REASONING_EFFORT} | exit_code: ${result.code}`;
-  return {
-    content: [{ type: "text", text: `${header}\n\n${finalMessage}` }],
-  };
-}
-
-async function handleCodexReview(params) {
+async function handleCodexReview(params, launch) {
   const cwd = params?.cwd ? path.resolve(String(params.cwd)) : process.cwd();
   const base = params?.base ? String(params.base).trim() : "";
   const commit = params?.commit ? String(params.commit).trim() : "";
@@ -461,7 +495,8 @@ async function handleCodexReview(params) {
     args.push("-");
   }
 
-  const result = await runCodexProcess({
+  const result = await runReview({
+    launch,
     args,
     stdinText: prompt || undefined,
     cwd,
@@ -491,169 +526,20 @@ async function handleCodexReview(params) {
 
 /* ----------------------------------------------------- Async job management */
 
-function handleCodexStart(params) {
-  const prompt = String(params?.prompt || "").trim();
-  if (!prompt) throw new Error("Missing required parameter: prompt");
-
-  const title = String(params?.title || prompt.slice(0, 60)).replace(/\s+/g, " ").trim();
-  const cwd = params?.cwd ? path.resolve(String(params.cwd)) : process.cwd();
-  const sandbox = params?.sandbox === "workspace-write" ? "workspace-write" : "read-only";
-  const sessionIdIn = params?.session_id ? String(params.session_id).trim() : "";
-  const model = ENFORCED_MODEL;
-  const effort = ENFORCED_REASONING_EFFORT;
-  const timeoutMs =
-    Number(params?.timeout_ms) > 0 ? Number(params.timeout_ms) : DEFAULT_ASYNC_TIMEOUT_MS;
-
-  const codexBin = findCodexBinary();
-  const jobId = `job-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
-  const outFile = makeTempFilePath(`codex-${jobId}`);
-
-  fs.mkdirSync(LOG_DIR, { recursive: true });
-  const logFile = path.join(LOG_DIR, `${jobId}.md`);
-  fs.writeFileSync(
-    logFile,
-    `# Codex 任务：${title}\n\n- **Job ID**: \`${jobId}\`\n- **工作目录**: \`${cwd}\`\n- **沙箱**: \`${sandbox}\`\n- **模型/思考强度**: \`${model || "config default"}\` / \`${effort}\`\n- **启动时间**: ${new Date().toISOString()}\n\n## 实时进度\n`,
-    "utf8"
-  );
-
-  const args = buildExecArgs({
-    sandbox,
-    cwd,
-    model,
-    effort,
-    outFile,
-    sessionId: sessionIdIn || undefined,
-  });
-
-  const child = spawn(codexBin, args, {
-    cwd,
-    env: { ...process.env },
-    stdio: ["pipe", "pipe", "pipe"],
-    windowsHide: true,
-  });
-
-  const job = {
-    jobId,
-    title,
-    cwd,
-    sandbox,
-    status: "running",
-    startedAt: Date.now(),
-    endedAt: null,
-    exitCode: null,
-    sessionId: sessionIdIn || null,
-    events: [],
-    lastAgentMessage: "",
-    lastError: "",
-    stderr: "",
-    finalOutput: "",
-    outFile,
-    logFile,
-    child,
-    timer: null,
-  };
-
-  job.timer = setTimeout(() => {
-    if (job.status !== "running") return;
-    job.status = "timeout";
-    job.lastError = `Timed out after ${timeoutMs}ms`;
-    appendJobLog(logFile, `- [${new Date().toLocaleTimeString()}] 超时中止 (${timeoutMs}ms)`);
-    try {
-      child.kill("SIGKILL");
-    } catch {
-      // ignore
-    }
-  }, timeoutMs);
-
-  let buf = "";
-  child.stdout.setEncoding("utf8");
-  child.stdout.on("data", (chunk) => {
-    buf += chunk;
-    const lines = buf.split(/\r?\n/);
-    buf = lines.pop() || "";
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith("{")) continue;
-      try {
-        const evt = JSON.parse(trimmed);
-        if (!job.sessionId) {
-          if (typeof evt.thread_id === "string") job.sessionId = evt.thread_id;
-          else if (typeof evt.session_id === "string") job.sessionId = evt.session_id;
-          else if (evt.thread && typeof evt.thread.id === "string") job.sessionId = evt.thread.id;
-        }
-        if (evt.type === "item.completed" && evt.item?.type === "agent_message" && typeof evt.item.text === "string") {
-          job.lastAgentMessage = evt.item.text;
-        }
-        if (evt.type === "turn.failed" && evt.error?.message) {
-          job.lastError = evt.error.message;
-        } else if (evt.type === "error" && evt.message) {
-          job.lastError = evt.message;
-        }
-        const summary = summarizeEvent(evt);
-        if (summary) {
-          const entry = `[${new Date().toLocaleTimeString()}] ${summary}`;
-          job.events.push(entry);
-          if (job.events.length > 100) job.events.shift();
-          appendJobLog(logFile, `- ${entry}`);
-        }
-      } catch {
-        // ignore non-JSON
-      }
-    }
-  });
-
-  child.stderr.setEncoding("utf8");
-  child.stderr.on("data", (chunk) => {
-    job.stderr += chunk;
-    if (job.stderr.length > 16000) job.stderr = job.stderr.slice(-16000);
-  });
-
-  child.on("error", (err) => {
-    clearTimeout(job.timer);
-    job.status = "failed";
-    job.endedAt = Date.now();
-    job.lastError = err.message;
-    appendJobLog(logFile, `\n## 进程错误\n${err.message}`);
-  });
-
-  child.on("close", (code) => {
-    clearTimeout(job.timer);
-    job.exitCode = code;
-    job.endedAt = Date.now();
-    const fileOut = safeReadAndRemove(job.outFile).trim();
-    job.finalOutput = fileOut || job.lastAgentMessage || "";
-    if (job.status === "running") {
-      job.status = code === 0 ? "completed" : "failed";
-    }
-    appendJobLog(
-      logFile,
-      `\n## 结束 (${job.status}, exit=${code}, session_id=${job.sessionId || "unknown"})\n\n${job.finalOutput || job.lastError || job.stderr.trim()}`
-    );
-  });
-
-  child.stdin.write(prompt, "utf8");
-  child.stdin.end();
-
-  jobs.set(jobId, job);
-
-  return {
-    content: [
-      {
-        type: "text",
-        text: [
-          `job_id: ${jobId}`,
-          `status: running`,
-          `title: ${title}`,
-          `sandbox: ${sandbox}`,
-          `log_file: ${logFile}`,
-          `提示：调用 codex_status({ job_id: "${jobId}" }) 可查看实时进度与最终输出。`,
-        ].join("\n"),
-      },
-    ],
-  };
+function pruneJobs(jobs) {
+  const cutoff = Date.now() - JOB_TTL_MS;
+  const finished = [];
+  for (const job of jobs.values()) {
+    if (job.endedAt === null) continue; // Even a cancelled child can still be draining.
+    if (job.endedAt <= cutoff) jobs.delete(job.jobId);
+    else finished.push(job);
+  }
+  if (finished.length <= MAX_FINISHED_JOBS) return;
+  finished.sort((a, b) => a.endedAt - b.endedAt);
+  for (const job of finished.slice(0, -MAX_FINISHED_JOBS)) jobs.delete(job.jobId);
 }
 
-function handleCodexStatus(params) {
+function handleCodexStatus(params, jobs) {
   const jobId = params?.job_id ? String(params.job_id).trim() : "";
   const tail = Number(params?.tail) > 0 ? Math.min(50, Number(params.tail)) : 15;
 
@@ -683,7 +569,8 @@ function handleCodexStatus(params) {
   const recentEvents = job.events.slice(-tail);
 
   const parts = [
-    `job_id: ${job.jobId} | status: ${job.status} | elapsed: ${elapsedSec}s | session_id: ${job.sessionId || "pending"} | exit_code: ${job.exitCode ?? "running"}`,
+    `job_id: ${job.jobId} | status: ${job.status} | elapsed: ${elapsedSec}s | session_id: ${job.sessionId || "pending"} | exit_code: ${job.exitCode ?? (job.endedAt === null ? "running" : "null")}`,
+    job.sandboxInfo,
     `log_file: ${job.logFile}`,
   ];
 
@@ -693,21 +580,15 @@ function handleCodexStatus(params) {
     parts.push(`\n--- 最近进度 ---\n(任务已启动，正在等待首批事件流...)`);
   }
 
-  if (job.status !== "running") {
-    if (job.finalOutput) {
-      parts.push(`\n--- 最终输出 ---\n${job.finalOutput}`);
-    } else if (job.lastError || job.stderr.trim()) {
-      parts.push(`\n--- 错误信息 ---\n${job.lastError || job.stderr.trim()}`);
-    }
-  }
+  if (job.status !== "running") parts.push("\n" + outputSections(job));
 
   return {
-    isError: job.status === "failed" || job.status === "timeout",
+    isError: job.status !== "running" && job.status !== "completed",
     content: [{ type: "text", text: parts.join("\n") }],
   };
 }
 
-function handleCodexStop(params) {
+function handleCodexStop(params, jobs) {
   const jobId = String(params?.job_id || "").trim();
   if (!jobId) throw new Error("Missing required parameter: job_id");
   const job = jobs.get(jobId);
@@ -717,14 +598,7 @@ function handleCodexStop(params) {
   if (job.status !== "running") {
     return { content: [{ type: "text", text: `任务 ${jobId} 已经结束 (status=${job.status})。` }] };
   }
-  job.status = "stopped";
-  clearTimeout(job.timer);
-  try {
-    job.child.kill("SIGKILL");
-  } catch {
-    // ignore
-  }
-  appendJobLog(job.logFile, `- [${new Date().toLocaleTimeString()}] 任务已被手动中止`);
+  interrupt(job, "stopped", "任务已被手动中止");
   return { content: [{ type: "text", text: `已中止任务 ${jobId} (session_id=${job.sessionId || "unknown"})。` }] };
 }
 
@@ -743,7 +617,7 @@ const TOOLS = [
           type: "string",
           enum: ["read-only", "workspace-write"],
           default: "read-only",
-          description: "Sandbox mode.",
+          description: "Requested sandbox for exec. Effective permissions on resume are unconfirmed.",
         },
         session_id: {
           type: "string",
@@ -826,6 +700,12 @@ const TOOLS = [
       properties: {
         session_id: { type: "string", description: "Previous session_id." },
         prompt: { type: "string", description: "Follow-up prompt." },
+        sandbox: {
+          type: "string",
+          enum: ["read-only", "workspace-write"],
+          default: "read-only",
+          description: "Requested sandbox for exec. Effective permissions on resume are unconfirmed.",
+        },
         cwd: { type: "string", description: "Working directory (absolute path)." },
         model: {
           type: "string",
@@ -860,6 +740,37 @@ const TOOLS = [
   },
 ];
 
+export function createBridge({ launch = spawnCodex, logDir = LOG_DIR } = {}) {
+  const jobs = new Map();
+  const runtime = { launch, logDir, jobs };
+  const cleanup = setInterval(() => pruneJobs(jobs), 60_000).unref();
+  return {
+    jobs,
+    async call(name, args) {
+      try {
+        pruneJobs(jobs);
+        switch (name) {
+          case "codex_status": return handleCodexStatus(args, jobs);
+          case "codex_stop": return handleCodexStop(args, jobs);
+          case "codex_review": return await handleCodexReview(args, launch);
+          case "codex_exec":
+          case "codex_reply":
+          case "codex_start": return await execute(args, runtime, name);
+          default: throw new Error(`Unknown tool: ${name}`);
+        }
+      } catch (err) {
+        return { isError: true, content: [{ type: "text", text: err.message || String(err) }] };
+      }
+    },
+    close() {
+      clearInterval(cleanup);
+      for (const job of jobs.values()) {
+        if (job.status === "running") interrupt(job, "stopped", "桥接进程关闭");
+      }
+    },
+  };
+}
+
 function sendMessage(msg) {
   process.stdout.write(`${JSON.stringify(msg)}\n`);
 }
@@ -874,7 +785,7 @@ function sendError(id, code, message, data) {
   sendMessage({ jsonrpc: "2.0", id, error: err });
 }
 
-async function handleRequest(msg) {
+async function handleRequest(msg, bridge) {
   const { id, method, params } = msg;
   if (id === undefined || id === null) return;
 
@@ -900,18 +811,11 @@ async function handleRequest(msg) {
       case "tools/call": {
         const name = params?.name;
         const args = params?.arguments || {};
-        let result;
-        if (name === "codex_start") result = handleCodexStart(args);
-        else if (name === "codex_status") result = handleCodexStatus(args);
-        else if (name === "codex_stop") result = handleCodexStop(args);
-        else if (name === "codex_exec") result = await handleCodexExec(args);
-        else if (name === "codex_reply") result = await handleCodexReply(args);
-        else if (name === "codex_review") result = await handleCodexReview(args);
-        else {
+        if (!TOOLS.some(tool => tool.name === name)) {
           sendError(id, -32601, `Unknown tool: ${name}`);
           return;
         }
-        sendResult(id, result);
+        sendResult(id, await bridge.call(name, args));
         return;
       }
       default:
@@ -922,35 +826,31 @@ async function handleRequest(msg) {
   }
 }
 
-const rl = readline.createInterface({
-  input: process.stdin,
-  crlfDelay: Infinity,
-});
-
-rl.on("line", (line) => {
-  const trimmed = line.trim();
-  if (!trimmed) return;
-  let msg;
-  try {
-    msg = JSON.parse(trimmed);
-  } catch (err) {
-    log("Invalid JSON received:", err.message);
-    return;
-  }
-  handleRequest(msg).catch((err) => {
-    log("Unhandled request error:", err.stack || err.message);
+const isMain = import.meta.main ?? (process.argv[1] && fs.existsSync(process.argv[1]) &&
+  !path.relative(fs.realpathSync(process.argv[1]), fileURLToPath(import.meta.url)));
+if (isMain) {
+  const bridge = createBridge();
+  const rl = readline.createInterface({
+    input: process.stdin,
+    crlfDelay: Infinity,
   });
-});
 
-rl.on("close", () => {
-  for (const job of jobs.values()) {
-    if (job.status === "running") {
-      try {
-        job.child.kill("SIGKILL");
-      } catch {
-        // ignore
-      }
+  rl.on("line", (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let msg;
+    try {
+      msg = JSON.parse(trimmed);
+    } catch (err) {
+      log("Invalid JSON received:", err.message);
+      return;
     }
-  }
-  process.exit(0);
-});
+    handleRequest(msg, bridge).catch((err) => {
+      log("Unhandled request error:", err.stack || err.message);
+    });
+  });
+  rl.on("close", () => {
+    bridge.close();
+    process.exit(0);
+  });
+}

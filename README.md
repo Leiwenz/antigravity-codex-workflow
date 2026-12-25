@@ -21,7 +21,9 @@
 ```text
 .
 ├── server.mjs                        # 零依赖 Node.js MCP Bridge v2（强制 gpt-6.3-astra + high，支持 env 覆盖）
-├── package.json                      # 基础元信息与语法校验脚本
+├── server.test.mjs                   # 模拟子进程的离线回归测试
+├── package.json                      # 基础元信息、语法检查和测试命令
+├── AGENTS.md                         # 维护说明与验证边界
 ├── .gitignore                        # 忽略 logs/ 运行日志与临时文件
 ├── examples/
 │   └── mcp_config.example.json       # Antigravity mcp_config.json 配置示例
@@ -53,9 +55,21 @@
 
 外部调用参数不会将其意外降级；如需调整，可通过 MCP 进程环境变量 `CODEX_ENFORCED_MODEL` 与 `CODEX_ENFORCED_REASONING_EFFORT` 统一覆盖。
 
+### 执行结果与续接
+
+- `codex_exec`、`codex_reply` 与 `codex_start` 共用 JSONL 解析和终态判断。异步启动只表示任务已派发。请用 `codex_status` 指定 `job_id` 获取单个任务的执行结果。
+- 非零退出、信号退出、`turn.failed`、未被后续 `turn.completed` 消除的 `error`、超时和手动停止，都会在结果中返回 `isError: true`。错误原因与部分输出分栏展示。成功时先读 `-o` 文件，缺失时回退到完整的非 `commentary` 回复。完整 JSON 即使没有末尾换行也会被处理。
+- 新任务和续接均默认请求 `read-only`。需要工作区写入时显式传 `sandbox: "workspace-write"`。续接使用 `codex exec -s <mode> -C <cwd> resume ...`，`sandbox_requested` 表示发送给 CLI 的请求。桥无法从当前事件流确认实际权限，因此返回 `sandbox_effective: unconfirmed`。
+
 ### 实时进度日志
 
 所有 `codex_start` 启动的任务都会将时间线、命令退出码与文件变更实时写入 `logs/<job_id>.md`（已通过 `.gitignore` 忽略），可随时打开查看。
+
+桥进程内保留全部进行中的任务，以及最近 24 小时内最多 100 条已结束任务。任务结束并关闭输出流后会释放子进程和计时器引用。过期、超出数量上限或重启后，旧任务无法再通过 `codex_status` 查询，磁盘日志仍保留。
+
+### 离线检查
+
+Node.js 20 及以上版本可直接执行 `npm run check` 和 `npm test`。测试使用内存子进程和独立临时目录，无需登录 Codex。真实 CLI 的会话恢复和权限生效情况需要单独验证。
 
 ---
 
