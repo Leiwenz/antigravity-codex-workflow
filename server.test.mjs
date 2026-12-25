@@ -1,60 +1,9 @@
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
 import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
-import { PassThrough } from "node:stream";
 import test from "node:test";
-import { createBridge } from "./server.mjs";
+import { fixture, message, text } from "./fixture.mjs";
 
-const message = (text, phase) => ({ type: "item.completed", item: { type: "agent_message", text, phase } });
 const failed = { type: "turn.failed", error: { message: "test failure" } };
-const text = result => result.content[0].text;
-
-// No CLI, account, network, or live log directory is used.
-function fixture(t) {
-  const logDir = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-test-"));
-  let child;
-  function launch(args, cwd) {
-    child = Object.assign(new EventEmitter(), {
-      args, cwd,
-      stdout: new PassThrough(), stderr: new PassThrough(), stdin: new PassThrough(),
-      kill(signal) { this.emit("close", null, signal); return true; },
-      finish({ events = [], tail = "", code = 0, stderr = "", file } = {}) {
-        const data = Buffer.from(events.map(evt => JSON.stringify(evt) + "\r\n").join("") + tail);
-        // Send individual bytes, including split UTF-8 and CRLF boundaries.
-        for (const byte of data) this.stdout.write(Buffer.of(byte));
-        this.stderr.write(stderr);
-        if (file) fs.writeFileSync(args[args.indexOf("-o") + 1], file);
-        this.emit("close", code);
-      },
-    });
-    return child;
-  }
-  const bridge = createBridge({ launch, logDir });
-  t.after(() => {
-    bridge.close();
-    fs.rmSync(logDir, { recursive: true, force: true });
-  });
-  const call = (name, args = {}) => bridge.call(name, { prompt: "test", ...args });
-  async function start(args) {
-    const result = await call("codex_start", args);
-    const id = text(result).match(/job_id: (\S+)/)[1];
-    return { child, result, id, job: bridge.jobs.get(id),
-      status: params => call("codex_status", { job_id: id, ...params }) };
-  }
-  async function run(name, output, args) {
-    if (name === "codex_start") {
-      const task = await start(args);
-      task.child.finish(output);
-      return task.status();
-    }
-    const result = call(name, { session_id: "original", ...args });
-    child.finish(output);
-    return result;
-  }
-  return { call, run, start, jobs: bridge.jobs, child: () => child };
-}
 
 for (const name of ["codex_exec", "codex_reply", "codex_start"]) {
   test(name + " preserves failure and partial output, including the last unterminated event", async t => {

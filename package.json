@@ -10,6 +10,7 @@
   "scripts": {
     "start": "node server.mjs",
     "check": "node --check server.mjs",
-    "test": "node --test server.test.mjs"
+    "test": "node --test server.test.mjs invariants.test.mjs",
+    "bench": "node bench.mjs"
   }
 }

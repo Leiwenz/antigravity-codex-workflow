@@ -21,7 +21,11 @@
 ```text
 .
 ├── server.mjs                        # 零依赖 Node.js MCP Bridge v2（强制 gpt-6.3-astra + high，支持 env 覆盖）
-├── server.test.mjs                   # 模拟子进程的离线回归测试
+├── server.test.mjs                   # 入口、失败、超时和续接回归
+├── fixture.mjs                       # 离线子进程与临时目录
+├── invariants.test.mjs               # 终态、流边界、权限与资源属性
+├── bench.mjs                         # 与 Git 基线交替运行的离线基准
+├── docs/INVARIANTS.md                # 历史问题、验证范围与性能数据
 ├── package.json                      # 基础元信息、语法检查和测试命令
 ├── AGENTS.md                         # 维护说明与验证边界
 ├── .gitignore                        # 忽略 logs/ 运行日志与临时文件
@@ -63,13 +67,15 @@
 
 ### 实时进度日志
 
-所有 `codex_start` 启动的任务都会将时间线、命令退出码与文件变更实时写入 `logs/<job_id>.md`（已通过 `.gitignore` 忽略），可随时打开查看。
+所有 `codex_start` 启动的任务都会将时间线、命令退出码与文件变更实时写入 `logs/<job_id>.md`（已通过 `.gitignore` 忽略），可随时打开查看。桥在每个含进度的数据块处理完毕前同步写出摘要。运行中若追加日志失败，指定任务的 `codex_status` 会显示 `log_warning`。
 
 桥进程内保留全部进行中的任务，以及最近 24 小时内最多 100 条已结束任务。任务结束并关闭输出流后会释放子进程和计时器引用。过期、超出数量上限或重启后，旧任务无法再通过 `codex_status` 查询，磁盘日志仍保留。
 
 ### 离线检查
 
 Node.js 20 及以上版本可直接执行 `npm run check` 和 `npm test`。测试使用内存子进程和独立临时目录，无需登录 Codex。真实 CLI 的会话恢复和权限生效情况需要单独验证。
+
+本地 Git 含 `27eacef` 对象时可运行 `npm run bench`，复核六个工具定义、不同分片下的 JSONL 性能、实时日志和状态查询。详见[不变量与离线复验](docs/INVARIANTS.md)。
 
 ---
 
