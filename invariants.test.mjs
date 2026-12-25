@@ -122,8 +122,72 @@ test("F3: one append per nonempty progress chunk, all lines live, bounded event 
   assert.ok(text(await task.status()).endsWith("最终输出 ---\ne240"));
 });
 
+test("F3: each progress batch and the final section follow the advertised log path after rotation", async t => {
+  const f = fixture(t);
+  for (const action of ["keep", "rename", "remove", "replace"]) {
+    const task = await f.start();
+    const { job, child } = task;
+    const file = job.logFile, archive = file + ".old";
+    child.stdout.write(line(message("before")));
+    const original = fs.readFileSync(file, "utf8");
+    const prefix = action === "replace" ? "new log\n" : action === "keep" ? original : "";
+    if (action === "remove") fs.unlinkSync(file);
+    if (action === "rename" || action === "replace") fs.renameSync(file, archive);
+    if (action === "replace") fs.writeFileSync(file, prefix);
+    const opens = t.mock.method(fs, "openSync");
+    child.stdout.write(line(message("after")) + line(message("latest")));
+    assert.equal(opens.mock.callCount(), action === "keep" ? 0 : 1);
+    opens.mock.restore();
+    const live = fs.readFileSync(file, "utf8");
+    assert.ok(live.startsWith(prefix));
+    assert.deepEqual([...live.slice(prefix.length).matchAll(/\[回复\] (\w+)/g)].map(m => m[1]), ["after", "latest"]);
+    const fd = job.fd;
+    child.finish();
+    released(task, fd);
+    const done = fs.readFileSync(file, "utf8");
+    assert.ok(done.startsWith(live));
+    assert.match(done.slice(live.length), /## 结束 \(completed,[\s\S]*最终输出 ---\nlatest\n$/);
+    if (action === "rename" || action === "replace") assert.equal(fs.readFileSync(archive, "utf8"), original);
+    assert.doesNotMatch(text(await task.status()), /log_warning/);
+  }
+});
+
+test("F3: an external writer can create the replacement between rotation detection and reopen", async t => {
+  const f = fixture(t);
+  const { job, child } = await f.start();
+  const file = job.logFile;
+  fs.renameSync(file, file + ".old");
+  const opened = fs.openSync;
+  t.mock.method(fs, "openSync", (target, flags) => {
+    const fd = opened(file, "ax");
+    try { fs.writeFileSync(fd, "external header\n"); } finally { fs.closeSync(fd); }
+    return opened(target, flags);
+  }, { times: 1 });
+  child.stdout.write(line(message("first batch")));
+  child.finish();
+  assert.match(fs.readFileSync(file, "utf8"), /^external header\n- .*\[回复\] first batch\n/);
+  assert.equal(job.logWarning, undefined);
+});
+
+test("F3: rotation after the last event still redirects the footer, even on cancellation", async t => {
+  const f = fixture(t);
+  for (const stop of [false, true]) {
+    const { job, child, id } = await f.start();
+    child.stdout.write(line(message("saved")));
+    const file = job.logFile, archive = file + ".old";
+    const original = fs.readFileSync(file, "utf8");
+    fs.renameSync(file, archive);
+    if (stop) await f.call("codex_stop", { job_id: id });
+    else child.finish();
+    const final = fs.readFileSync(file, "utf8");
+    assert.match(final, stop ? /任务已被手动中止[\s\S]*## 结束 \(stopped,/ : /## 结束 \(completed,/);
+    assert.match(final, /输出 ---\nsaved\n$/);
+    assert.equal(fs.readFileSync(archive, "utf8"), original);
+  }
+});
+
 function released({ job, child }, fd) {
-  for (const key of ["child", "timer", "fd", "stderr", "candidate", "lastMessage", "processError"]) {
+  for (const key of ["child", "timer", "fd", "logId", "stderr", "candidate", "lastMessage", "processError"]) {
     assert.equal(Object.hasOwn(job, key), false, key);
   }
   for (const source of [child, child.stdin, child.stdout, child.stderr]) {
@@ -249,6 +313,26 @@ test("F6: launch failures close the log, synchronous stdin failure terminates an
   assert.equal(task.result.isError, true);
   assert.match(text(await task.status()), /stdin closed/);
   assert.equal(task.job.fd, undefined);
+});
+
+test("F6: a blocked log path reports the gap and retries the footer after recovery", async t => {
+  const f = fixture(t);
+  const task = await f.start();
+  const { job, child } = task;
+  const { fd, logFile } = job;
+  fs.renameSync(logFile, logFile + ".old");
+  fs.mkdirSync(logFile);
+  child.stdout.write(line(message("answer")));
+  assert.throws(() => fs.fstatSync(fd), { code: "EBADF" });
+  assert.match(text(await task.status()), /log_warning: .*regular file/);
+  fs.rmdirSync(logFile);
+  child.finish();
+  const status = await task.status();
+  assert.equal(status.isError, false);
+  assert.match(text(status), /log_warning:/);
+  assert.match(fs.readFileSync(logFile, "utf8"), /## 结束 \(completed,[\s\S]*最终输出 ---\nanswer\n$/);
+  assert.equal(job.fd, undefined);
+  assert.equal(job.logId, undefined);
 });
 
 test("F6: log write errors surface without destroying the output, unlink failure keeps a readable result", async t => {

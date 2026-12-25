@@ -191,19 +191,43 @@ function summarizeEvent(evt) {
   return null;
 }
 
+function openLog(job, flags) {
+  job.fd = fs.openSync(job.logFile, flags);
+  job.logId = fs.fstatSync(job.fd, { bigint: true });
+}
+
+function releaseLog(job) {
+  if (job.fd === undefined) return;
+  try { fs.closeSync(job.fd); } catch (err) { job.logWarning = err.code || "close failed"; }
+  delete job.fd;
+  delete job.logId;
+}
+
+// An open descriptor survives renames and unlinks. Verify its identity at
+// the advertised path once per batch, including the final section.
+function logMatches(job) {
+  const file = fs.lstatSync(job.logFile, { bigint: true, throwIfNoEntry: false });
+  if (file && !file.isFile()) throw new Error("log path is not a regular file");
+  return file && job.logId && file.dev === job.logId.dev && file.ino === job.logId.ino;
+}
+
 function writeLog(job, text) {
   try {
+    if (!logMatches(job)) {
+      releaseLog(job); // Release a pending Windows deletion before recreating.
+      openLog(job, "a"); // A rotator may have already created the replacement.
+      if (!logMatches(job)) throw new Error("log path changed during reopen");
+    }
     fs.appendFileSync(job.fd, text);
   } catch (err) {
-    job.logWarning = err.code || "write failed";
+    releaseLog(job);
+    job.logWarning = err.code || err.message || "write failed";
   }
 }
 
 function closeLog(job, text) {
-  if (job.fd === undefined) return;
   writeLog(job, text + "\n");
-  try { fs.closeSync(job.fd); } catch (err) { job.logWarning = err.code || "close failed"; }
-  delete job.fd;
+  releaseLog(job);
 }
 
 function spawnCodex(args, cwd) {
@@ -400,7 +424,7 @@ async function execute(params, runtime, name) {
   try {
     if (asyncJob) {
       fs.mkdirSync(runtime.logDir, { recursive: true });
-      job.fd = fs.openSync(logFile, "ax");
+      openLog(job, "ax");
       fs.writeFileSync(job.fd, [
         `# Codex 任务：${title}\n`,
         `- **Job ID**: \`${jobId}\``,
